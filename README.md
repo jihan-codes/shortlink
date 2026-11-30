@@ -2,35 +2,38 @@
 
 একটা URL shortener। সিরিজের প্রতিটা পর্বে যা শিখি, এখানে অ্যাপ্লাই করি।
 
-## এখন পর্যন্ত (EP 02, Load Balancer পার্ট ১)
-- `app/server.js` — Express দিয়ে লেখা ছোট server। JSON-এ বলে দেয় কোন কপি উত্তর দিল (`NAME` environment variable থেকে)।
+## এখন পর্যন্ত (EP 02, Load Balancer পার্ট ২)
+- পার্ট ১-এর ৪০৪ bug ঠিক: লিংক এখন থাকে **Redis**-এ, তাই অ্যাপ কপিগুলো stateless। কেন এই সিদ্ধান্ত: [`docs/adr/001-shared-store-redis.md`](docs/adr/001-shared-store-redis.md)।
+- `app/server.js` — Express 5 + `redis` (node-redis)। `REDIS_URL` থেকে connect করে, আগে connect তারপর `listen`।
   - `GET /` → `{ app, server }`
   - `GET /health` → `{ status: "ok" }`
-  - `POST /shorten?url=...` → ছোট লিংক
-  - `GET /:code` → 302 redirect, না পেলে 404
-- `app/package.json` — একমাত্র dependency: `express` (v5)।
-- `app/Dockerfile` — `node:22-alpine` থেকে ইমেজ বানায়; আগে `package.json` কপি করে `npm install` (ক্যাশের সুবিধা), তারপর `server.js`, port 3000। `HEALTHCHECK` প্রতি 5s-এ `/health` কল করে, তাই `docker compose ps`-এ `(healthy)` দেখায়।
-- `docker-compose.yml` — একই ইমেজ থেকে ৩টা কপি (app1, app2, app3), প্রতিটার আলাদা `NAME`। তারপর Nginx: বাইরে শুধু তারই port খোলা (`8080:80`), `nginx.conf` ভেতরে বসানো হয়, আর `depends_on` দিয়ে অ্যাপগুলোর পরে চালু হয়।
-- `nginx.conf` — Round Robin (ডিফল্ট), passive health check (`max_fails` / `fail_timeout`), ফেইল হলে পরের server-এ retry (`proxy_next_upstream`), কানেক্ট টাইমআউট 1s।
+  - `POST /shorten?url=...` → ছোট লিংক (`SET link:<code>`)
+  - `GET /:code` → 302 redirect (`GET link:<code>`), না পেলে 404
+  - `redis.on('error', ...)` জরুরি: না থাকলে Redis restart হলে সব অ্যাপ crash করে।
+- `app/package.json` — dependency: `express` (v5), `redis` (v5)।
+- `app/Dockerfile` — পার্ট ১-এর মতোই।
+- `docker-compose.yml` — নতুন `redis` সার্ভিস (`redis:7-alpine`, বাইরে কোনো port খোলা না)। app1-3 পায় `REDIS_URL: redis://redis:6379` আর `depends_on: redis`।
+- `nginx.conf` — Round Robin (ডিফল্ট)। কমেন্টে রাখা আছে `least_conn`, `ip_hash` আর `weight=3`, পরীক্ষা করার জন্য।
 
 ## চালানো
 ```bash
 docker compose up -d --build
-docker compose ps                                           # app1-3 (healthy)
-for i in 1 2 3 4 5 6; do curl -s -w "\n" localhost:8080; done # app1, app2, app3, app1, ...
-docker compose stop app2                                    # app2 "ক্র্যাশ"
-for i in 1 2 3 4; do curl -s -w "  %{time_total}s\n" localhost:8080; done   # একটায় ~1s: app2-তে টাইমআউট, তারপর retry
-docker compose start app2                                   # ~10s পর আবার ট্রাফিক পায়
+curl -s -X POST "localhost:8080/shorten?url=https://github.com/jihan-codes/shortlink"
+for i in 1 2 3 4 5 6; do curl -s -o /dev/null -w "%{http_code} " localhost:8080/<code>; done   # 302 x6
+docker compose exec redis redis-cli get link:<code>
+docker compose restart app1 app2 app3          # তবুও 302
 docker compose down
 ```
 
-## জেনেশুনে রাখা বাগ (পার্ট ২-এ ঠিক হবে)
-লিংক রাখা হয় প্রতিটা কপির নিজের মেমোরিতে। app1-এ বানানো লিংক app2/app3-তে গেলে 404:
-```bash
-curl -s -X POST "localhost:8080/shorten?url=https://example.com"
-curl -s -o /dev/null -w "%{http_code}\n" localhost:8080/<code>   # তিনবার চালান: 404 / 302 / 404 জাতীয় ফল
-```
-Sticky session কেন পুরো সমাধান না, আর আসল সমাধান (stateless server + শেয়ার্ড স্টোর) পার্ট ২-এ।
+## Algorithm নিয়ে পরীক্ষা
+- **Weighted Round Robin**: `nginx.conf`-এ app1-এর লাইনে `weight=3` দিন, তারপর `docker compose restart nginx`। 100 request-এ app1 ≈ 60, app2 ≈ 20, app3 ≈ 20।
+- **Least Connections**: upstream-এ `least_conn;` চালু করুন। `docker compose pause app1` দিয়ে app1 আটকে রাখুন, কয়েকটা লম্বা request ব্যাকগ্রাউন্ডে চালু রাখুন (`curl -m 15 localhost:8080 &`), তারপর `curl -m 3` দিয়ে ৬টা request। Round Robin-এ কিছু timeout হয়, `least_conn`-এ সবগুলো app2/app3-তে যায়। শেষে `docker compose unpause app1`।
+- **IP Hash**: `ip_hash;` চালু করলে 404 লুকায়, কিন্তু app1 stop/restart করলে আবার 404। এই কারণেই আমরা Redis বেছে নিয়েছি।
+
+## জেনেশুনে রাখা দুর্বলতা (পরের পর্বে)
+- Redis একটাই কপি: Redis থামলে request আটকে যায়।
+- Redis-এ volume নেই: `docker compose down` করে আবার `up` দিলে সব লিংক উধাও। স্থায়ী database আসবে EP 03-এ।
+- Deploy-এর সময় চলতি request কেন fail করে, L4 vs L7, SSL, connection draining: পার্ট ৩-এ।
 
 ## নোট
 - `zone shortlink 64k;` না দিলে Nginx-এর প্রতিটা worker নিজের মতো Round Robin করে, তখন ক্রম এলোমেলো দেখায়।

@@ -1,16 +1,28 @@
 services:
+  redis:
+    image: redis:7-alpine
+
   app1:
     build: ./app
     environment:
       NAME: app1
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      - redis
   app2:
     build: ./app
     environment:
       NAME: app2
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      - redis
   app3:
     build: ./app
     environment:
       NAME: app3
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      - redis
 
   nginx:
     image: nginx:1.27-alpine
