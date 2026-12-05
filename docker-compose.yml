@@ -7,6 +7,7 @@ services:
     environment:
       NAME: app1
       REDIS_URL: redis://redis:6379
+    stop_grace_period: 30s
     depends_on:
       - redis
   app2:
@@ -14,6 +15,7 @@ services:
     environment:
       NAME: app2
       REDIS_URL: redis://redis:6379
+    stop_grace_period: 30s
     depends_on:
       - redis
   app3:
@@ -21,6 +23,7 @@ services:
     environment:
       NAME: app3
       REDIS_URL: redis://redis:6379
+    stop_grace_period: 30s
     depends_on:
       - redis
 

@@ -4,15 +4,31 @@ const { createClient } = require('redis');
 const app = express();
 app.set('trust proxy', 1);
 const NAME = process.env.NAME || 'app';
+const VERSION = process.env.VERSION || 'v1';
 const redis = createClient({ url: process.env.REDIS_URL });
 redis.on('error', (err) => console.error('redis error:', err.message));
+let shuttingDown = false;
 
-app.get('/health', (req, res) => {
+// liveness: is the process alive? (if not, restart it)
+app.get('/health/live', (req, res) => {
   res.json({ status: 'ok' });
 });
 
+// readiness: can it serve traffic right now? (if not, send no traffic)
+app.get('/health/ready', (req, res) => {
+  if (shuttingDown) return res.status(503).json({ status: 'shutting down' });
+  if (!redis.isReady) return res.status(503).json({ status: 'redis down' });
+  res.json({ status: 'ready' });
+});
+
 app.get('/', (req, res) => {
-  res.json({ app: 'ShortLink', server: NAME });
+  res.json({ app: 'ShortLink', server: NAME, version: VERSION });
+});
+
+app.all('/slow', async (req, res) => {
+  const ms = Number(req.query.ms) || 3000;
+  await new Promise((r) => setTimeout(r, ms));
+  res.json({ server: NAME, took: ms });
 });
 
 app.get('/whoami', (req, res) => {
@@ -35,5 +51,15 @@ app.get('/:code', async (req, res) => {
 });
 
 redis.connect().then(() => {
-  app.listen(3000, () => console.log(`${NAME} listening on 3000`));
+  const server = app.listen(3000, () => console.log(`${NAME} ${VERSION} listening on 3000`));
+
+  process.on('SIGTERM', () => {
+    console.log(`${NAME}: SIGTERM, finishing in-flight requests`);
+    shuttingDown = true;
+    server.close(async () => {
+      await redis.quit();
+      console.log(`${NAME}: all requests done, bye`);
+      process.exit(0);
+    });
+  });
 });
