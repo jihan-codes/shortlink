@@ -38,10 +38,23 @@ app.get('/whoami', (req, res) => {
 app.post('/shorten', async (req, res) => {
   const longUrl = req.query.url;
   if (!longUrl) return res.status(400).json({ error: 'url is required' });
+
+  // Idempotency-Key: same key = same answer, the link is created only once
+  const key = req.get('Idempotency-Key');
+  if (key) {
+    const isNew = await redis.set(`idem:${key}`, 'pending', { NX: true, EX: 86400 });
+    if (!isNew) {
+      const saved = await redis.get(`idem:${key}`);
+      if (saved === 'pending') return res.status(409).json({ error: 'in progress' });
+      return res.status(200).json(JSON.parse(saved));
+    }
+  }
+
   const code = Math.random().toString(36).slice(2, 8);
   await redis.set(`link:${code}`, longUrl);
-  const short = `${req.protocol}://${req.get('host')}/${code}`;
-  res.status(201).json({ short, server: NAME });
+  const body = { short: `${req.protocol}://${req.get('host')}/${code}`, server: NAME };
+  if (key) await redis.set(`idem:${key}`, JSON.stringify(body), { EX: 86400 });
+  res.status(201).json(body);
 });
 
 app.get('/:code', async (req, res) => {
