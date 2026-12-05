@@ -2,41 +2,53 @@
 
 একটা URL shortener। সিরিজের প্রতিটা পর্বে যা শিখি, এখানে অ্যাপ্লাই করি।
 
-## এখন পর্যন্ত (EP 02, Load Balancer পার্ট ২)
-- পার্ট ১-এর ৪০৪ bug ঠিক: লিংক এখন থাকে **Redis**-এ, তাই অ্যাপ কপিগুলো stateless। কেন এই সিদ্ধান্ত: [`docs/adr/001-shared-store-redis.md`](docs/adr/001-shared-store-redis.md)।
-- `app/server.js` — Express 5 + `redis` (node-redis)। `REDIS_URL` থেকে connect করে, আগে connect তারপর `listen`।
-  - `GET /` → `{ app, server }`
-  - `GET /health` → `{ status: "ok" }`
-  - `POST /shorten?url=...` → ছোট লিংক (`SET link:<code>`)
-  - `GET /:code` → 302 redirect (`GET link:<code>`), না পেলে 404
-  - `redis.on('error', ...)` জরুরি: না থাকলে Redis restart হলে সব অ্যাপ crash করে।
-- `app/package.json` — dependency: `express` (v5), `redis` (v5)।
-- `app/Dockerfile` — পার্ট ১-এর মতোই।
-- `docker-compose.yml` — নতুন `redis` সার্ভিস (`redis:7-alpine`, বাইরে কোনো port খোলা না)। app1-3 পায় `REDIS_URL: redis://redis:6379` আর `depends_on: redis`।
-- `nginx.conf` — Round Robin (ডিফল্ট)। কমেন্টে রাখা আছে `least_conn`, `ip_hash` আর `weight=3`, পরীক্ষা করার জন্য।
+## এখন পর্যন্ত (EP 02, Load Balancer পার্ট ৩)
+- **HTTPS**: Nginx-এ SSL termination, port 80 থেকে `301` redirect, HTTP/2। কেন: [`docs/adr/002-ssl-termination-at-lb.md`](docs/adr/002-ssl-termination-at-lb.md)।
+- **Forwarded header**: Nginx পাঠায় `Host`, `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`। app-এ `app.set('trust proxy', 1)`। ছোট লিংক এখন সঠিক: `https://localhost:8443/<code>`।
+- **Path routing**: `/static/` সরাসরি Nginx disk থেকে (`static/style.css`), Node পর্যন্ত যায় না।
+- **Host routing**: `admin.localhost` → শুধু app3 (`upstream admin`)। ডেমোর জন্য app3-কে "admin service" ধরা।
+- **Cookie sticky** (কমেন্টে): `hash $cookie_sid consistent;` চালু করলে একই `sid` cookie সবসময় একই server-এ। ShortLink stateless (Redis), তাই ডিফল্টে বন্ধ।
+- পার্ট ২ থেকে: Redis shared store ([`docs/adr/001-shared-store-redis.md`](docs/adr/001-shared-store-redis.md))।
+
+`app/server.js`:
+- `GET /` → `{ app, server }`
+- `GET /health` → `{ status: "ok" }`
+- `GET /whoami` → `{ server, ip, protocol, host }` (header ঠিক আছে কিনা দেখার জন্য)
+- `POST /shorten?url=...` → `{ short, server }`
+- `GET /:code` → 302 redirect, না পেলে 404
 
 ## চালানো
+প্রথমবার local certificate বানান (self-signed, শুধু টেস্টের জন্য, `certs/` git-এ নেই):
+```bash
+mkdir -p certs
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout certs/shortlink.key -out certs/shortlink.crt \
+  -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost"
+```
+তারপর:
 ```bash
 docker compose up -d --build
-curl -s -X POST "localhost:8080/shorten?url=https://github.com/jihan-codes/shortlink"
-for i in 1 2 3 4 5 6; do curl -s -o /dev/null -w "%{http_code} " localhost:8080/<code>; done   # 302 x6
-docker compose exec redis redis-cli get link:<code>
-docker compose restart app1 app2 app3          # তবুও 302
+curl -sI http://localhost:8080/                       # 301 -> https://localhost:8443/
+curl -sk https://localhost:8443/                      # Round Robin: app1, app2, app3
+curl -sk -X POST "https://localhost:8443/shorten?url=https://github.com/jihan-codes/shortlink"
+curl -sk https://localhost:8443/whoami                # protocol https, আসল client IP
+curl -skI https://localhost:8443/static/style.css     # শুধু server: nginx, x-powered-by নেই
+for i in 1 2 3; do curl -sk https://admin.localhost:8443/; echo; done   # সব app3
 docker compose down
 ```
+`-k` লাগে কারণ cert self-signed। `admin.localhost` বেশিরভাগ সিস্টেমে নিজে থেকেই 127.0.0.1-এ যায়; না গেলে `curl --resolve admin.localhost:8443:127.0.0.1 ...`।
 
-## Algorithm নিয়ে পরীক্ষা
-- **Weighted Round Robin**: `nginx.conf`-এ app1-এর লাইনে `weight=3` দিন, তারপর `docker compose restart nginx`। 100 request-এ app1 ≈ 60, app2 ≈ 20, app3 ≈ 20।
-- **Least Connections**: upstream-এ `least_conn;` চালু করুন। `docker compose pause app1` দিয়ে app1 আটকে রাখুন, কয়েকটা লম্বা request ব্যাকগ্রাউন্ডে চালু রাখুন (`curl -m 15 localhost:8080 &`), তারপর `curl -m 3` দিয়ে ৬টা request। Round Robin-এ কিছু timeout হয়, `least_conn`-এ সবগুলো app2/app3-তে যায়। শেষে `docker compose unpause app1`।
-- **IP Hash**: `ip_hash;` চালু করলে 404 লুকায়, কিন্তু app1 stop/restart করলে আবার 404। এই কারণেই আমরা Redis বেছে নিয়েছি।
+## পরীক্ষা
+- **Cookie sticky**: `nginx.conf`-এ `hash $cookie_sid consistent;` আনকমেন্ট করে `docker compose restart nginx`, তারপর
+  `for c in rafi rafi rafi nila nila mitu; do curl -sk -b sid=$c https://localhost:8443/; echo; done`। একই নাম সবসময় একই server।
+- **L4 (stream)**: Nginx-এর `stream {}` block দিয়ে TCP proxy করলে Round Robin চলে, কিন্তু Nginx URL/header/cookie দেখে না, আর app দেখে Nginx-এর IP।
 
-## জেনেশুনে রাখা দুর্বলতা (পরের পর্বে)
-- Redis একটাই কপি: Redis থামলে request আটকে যায়।
-- Redis-এ volume নেই: `docker compose down` করে আবার `up` দিলে সব লিংক উধাও। স্থায়ী database আসবে EP 03-এ।
-- Deploy-এর সময় চলতি request কেন fail করে, L4 vs L7, SSL, connection draining: পার্ট ৩-এ।
+## জেনেশুনে রাখা দুর্বলতা (পরের পার্টে)
+- Deploy বা restart-এর সময় চলতি request fail (502): health check, graceful shutdown, rolling deploy আসছে **পার্ট ৪**-এ।
+- Timeout, retry-এর ঝুঁকি, 502/503/504, global load balancing: **পার্ট ৫**।
+- Redis একটাই কপি, volume নেই: স্থায়ী database EP 03-এ।
 
 ## নোট
-- `zone shortlink 64k;` না দিলে Nginx-এর প্রতিটা worker নিজের মতো Round Robin করে, তখন ক্রম এলোমেলো দেখায়।
-- Nginx (ফ্রি ভার্সন) নিজে `/health` কল করে না; আসল request ফেইল হলে server-কে `fail_timeout` সময়ের জন্য বাদ দেয় (passive)। Active health check আছে Nginx Plus, HAProxy আর ক্লাউড Load Balancer-এ। Dockerfile-এর `HEALTHCHECK` শুধু Docker-এর জন্য, Nginx সেটা দেখে না।
-- `depends_on` শুধু চালু হওয়ার ক্রম ঠিক করে, অ্যাপ "রেডি" কিনা সেটার অপেক্ষা করে না।
-- Nginx শুরুতেই `app1/app2/app3` নাম থেকে IP বের করে রাখে। কন্টেইনার আবার চালু হয়ে নতুন IP পেলে Nginx reload লাগতে পারে (নতুন Nginx-এ `resolve` প্যারামিটার আছে, পরে দেখাব)।
+- Nginx-এর `sticky cookie` directive শুধু Nginx Plus-এ; ফ্রি ভার্সনে `hash $cookie_... consistent`।
+- `location` মিলানো: সবচেয়ে লম্বা prefix জেতে, তাই `/static/...` যায় disk-এ, বাকি সব `location /`-এ।
+- `proxy_set_header` না দিলে Nginx ডিফল্টে `Host: $proxy_host` (upstream নাম) পাঠায়।
